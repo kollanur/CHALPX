@@ -1,0 +1,34 @@
+# build output
+build/
+build-*/
+_build*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.o
+*.a
+*.so
+*.ninja*
+.ninja_*
+
+# results and logs from runs
+results/
+*.log
+*.tar.gz
+
+# llama.cpp checkout and models (fetched by llm scripts)
+llm/**/llama.cpp/
+llm/**/models/
+*.gguf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

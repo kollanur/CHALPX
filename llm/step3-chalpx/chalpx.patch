@@ -1,0 +1,743 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu-impl.h b/ggml/src/ggml-cpu/ggml-cpu-impl.h
+index 590215b8c..c1c324adf 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu-impl.h
++++ b/ggml/src/ggml-cpu/ggml-cpu-impl.h
+@@ -540,6 +540,10 @@ void ggml_barrier(struct ggml_threadpool * tp);
+ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
+ int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
+ 
++// CHALPX (ggml-cpu.c): chunks [0, limit) may be taken by this member; limit < nchunks only for
++// LITTLE members when CHALPX lets the big members finish the tail of a matrix product
++int64_t ggml_chalpx_chunk_limit(const struct ggml_compute_params * params, int64_t nchunks);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 39920c77b..07ab911a1 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -511,6 +511,8 @@ struct ggml_threadpool {
+     uint32_t     poll;        // Polling level (0 - no polling)
+ 
+     enum ggml_status ec;
++
++    struct chalpx_state * hx;  // CHALPX (GGML_CHALPX=1), NULL otherwise
+ };
+ 
+ // Per-thread state
+@@ -525,6 +527,8 @@ struct ggml_compute_state {
+     int ith;
+ };
+ 
++#include "chalpx.inc.h"
++
+ // Helpers for polling loops
+ #if defined(__aarch64__) && ( defined(__clang__) || defined(__GNUC__) )
+ static inline void ggml_thread_cpu_relax(void) {
+@@ -1532,6 +1536,7 @@ UseGgmlGemm2:;
+ 
+     // The first chunk comes from our thread_id, the rest will get auto-assigned.
+     int current_chunk = ith;
++    const int64_t hx_lim = ggml_chalpx_chunk_limit(params, nchunk0 * nchunk1);
+ 
+     while (current_chunk < nchunk0 * nchunk1) {
+         const int64_t ith0 = current_chunk % nchunk0;
+@@ -1557,6 +1562,12 @@ UseGgmlGemm2:;
+             break;
+         }
+ 
++        // CHALPX: a LITTLE member leaves the tail of the product to the big members
++        if (hx_lim < nchunk0 * nchunk1 &&
++            atomic_load_explicit(&params->threadpool->current_chunk, memory_order_relaxed) >= hx_lim) {
++            break;
++        }
++
+         current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+     }
+ 
+@@ -2918,6 +2929,8 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+ 
+     ggml_mutex_destroy(&threadpool->mutex);
+     ggml_cond_destroy(&threadpool->cond);
++
++    chalpx_free(threadpool);
+ #endif // GGML_USE_OPENMP
+ 
+     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
+@@ -3268,8 +3281,18 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     set_numa_thread_affinity(state->ith);
+ #endif
+ 
++#if GGML_CHALPX_ON
++    struct chalpx_state * hx = tp->hx;
++    const int64_t hx_w0 = hx ? chalpx_now_ns() : 0;
++    const int64_t hx_c0 = hx ? chalpx_cpu_ns() : 0;
++#endif
++
+     struct ggml_compute_params params = {
++#if GGML_CHALPX_ON
++        /*.ith        =*/ hx ? hx->rank[state->ith] : state->ith,
++#else
+         /*.ith        =*/ state->ith,
++#endif
+         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
+         /*.wsize      =*/ cplan->work_size,
+         /*.wdata      =*/ cplan->work_data,
+@@ -3321,6 +3344,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++#if GGML_CHALPX_ON
++    if (hx) {
++        struct chalpx_slot * s = &hx->slot[state->ith];
++        s->wall_ns = chalpx_now_ns() - hx_w0;
++        s->cpu_ns  = chalpx_cpu_ns() - hx_c0;
++        s->cpu     = sched_getcpu();
++        s->ran     = 1;
++    }
++#endif
++
+     ggml_barrier(state->threadpool);
+ 
+ #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+@@ -3343,6 +3376,11 @@ static inline bool ggml_graph_compute_thread_ready(struct ggml_compute_state * s
+     int n_graph   = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed);
+     int n_threads = n_graph & GGML_THREADPOOL_N_THREADS_MASK;
+     if (n_graph != state->last_graph) {
++#if GGML_CHALPX_ON
++        if (threadpool->hx) {
++            state->pending = (threadpool->hx->rank[state->ith] >= 0);
++        } else
++#endif
+         state->pending    = (state->ith < n_threads);
+         state->last_graph = n_graph;
+         return true;
+@@ -3380,7 +3418,13 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state *
+ static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state * state) {
+     struct ggml_threadpool * threadpool = state->threadpool;
+ 
+-    if (ggml_graph_compute_poll_for_work(state)) {
++#if GGML_CHALPX_ON
++    // CHALPX: a member that sits out (or is not in this phase's set) sleeps instead of spinning
++    const bool hx_idle = threadpool->hx && threadpool->hx->rank[state->ith] < 0;
++#else
++    const bool hx_idle = false;
++#endif
++    if (!hx_idle && ggml_graph_compute_poll_for_work(state)) {
+         ggml_graph_compute_thread_sync(state);
+         return state->pending;
+     }
+@@ -3490,6 +3534,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+         threadpool->poll             = tpp->poll;
+         threadpool->prio             = tpp->prio;
+         threadpool->ec               = GGML_STATUS_SUCCESS;
++        threadpool->hx               = NULL;
+     }
+ 
+     // Allocate and init workers state
+@@ -3520,15 +3565,20 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+ 
+     int32_t cpumask_iter = 0;
+ 
++    // masks first (same order as upstream: members 1..n-1, then the caller), so that
++    // CHALPX knows every member's core before any thread starts
+     for (int j = 1; j < tpp->n_threads; j++) {
+         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
++    }
++    ggml_thread_cpumask_next(tpp->cpumask, workers[0].cpumask, tpp->strict_cpu, &cpumask_iter);
+ 
++    chalpx_init(threadpool);
++
++    for (int j = 1; j < tpp->n_threads; j++) {
+         int32_t rc = ggml_thread_create(&workers[j].thrd, NULL, ggml_graph_compute_secondary_thread, &workers[j]);
+         GGML_ASSERT(rc == 0);
+     }
+ 
+-    ggml_thread_cpumask_next(tpp->cpumask, workers[0].cpumask, tpp->strict_cpu, &cpumask_iter);
+-
+     if (!threadpool->pause) {
+         // Update main thread prio and affinity at the start, otherwise we'll do it in resume
+         ggml_thread_apply_priority(threadpool->prio);
+@@ -3603,11 +3653,25 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+         n_threads = threadpool->n_threads;
+     }
+ 
++#if GGML_CHALPX_ON
++    int64_t hx_t0 = 0;
++    if (threadpool->hx) {
++        n_threads = chalpx_plan(threadpool, cgraph, n_threads);
++        hx_t0 = chalpx_now_ns();
++    }
++#endif
++
+     // Kick all threads to start the new graph
+     ggml_graph_compute_kickoff(threadpool, n_threads);
+ 
+     // This is a work thread too
+     ggml_graph_compute_thread(&threadpool->workers[0]);
++
++#if GGML_CHALPX_ON
++    if (threadpool->hx) {
++        chalpx_update(threadpool, chalpx_now_ns() - hx_t0);
++    }
++#endif
+ #endif
+ 
+     // don't leave affinity set on the main thread
+diff --git a/ggml/src/ggml-cpu/chalpx.inc.h b/ggml/src/ggml-cpu/chalpx.inc.h
+new file mode 100644
+index 000000000..c1f71d873
+--- /dev/null
++++ b/ggml/src/ggml-cpu/chalpx.inc.h
+@@ -0,0 +1,526 @@
++// CHALPX inside ggml's CPU thread pool (Heterogeneity-Aware Resource Partitioning).
++//
++// Included once from ggml-cpu.c, after struct ggml_threadpool. Only used by the
++// non-OpenMP thread pool (GGML_OPENMP=OFF), only on Linux, and only when the
++// environment variable GGML_CHALPX=1 is set: without it every function below
++// returns at once and ggml behaves exactly as upstream.
++//
++// What it does, per graph (one graph = one token in generation, one ubatch in
++// the prompt phase):
++//   1. Member set per phase. Generation and prompt graphs are told apart by the
++//      batch width of their matrix products. For generation a small learner tries
++//      four candidates (all cores; all cores with the LITTLE cores leaving the last
++//      40% or 70% of each matrix product's chunks to the big cores; big cores
++//      only), times each for 3 tokens after 1 warm-up token, keeps the fastest
++//      ("all" unless another is 2% faster), and checks again when the median of
++//      the last 8 tokens is 25% slower than at the choice, or every 1024 tokens.
++//      The prompt phase uses all cores (it is compute bound; Step 1 data).
++//   2. Sit-out. Every member measures the time it lost to other programs during
++//      the graph: wall time minus its own CPU time (the thread spins at barriers,
++//      so a thread that runs all the time loses nothing). A member that lost more
++//      than GGML_CHALPX_THR (0.15) of the graph in 2 of its last 3 graphs sits out:
++//      it gets no rows, takes no part in the barriers, and sleeps instead of
++//      spinning. When its back-off runs out (16 graphs, doubling to 1024) CHALPX
++//      first reads the core's busy time from /proc/stat for the time it was out:
++//      if somebody else kept the core busier than GGML_CHALPX_BUSY (0.2), the
++//      member stays out (back-off doubles); otherwise it takes part again (a
++//      probe), and sits out again if it still loses time.
++//   3. Caller move. The calling thread (member 0) cannot sit out. If its own core
++//      is busy, it swaps cores with a member on a quiet core, and that member,
++//      now on the busy core, sits out.
++// Rows and chunks are only handed out differently; each chunk is computed by the
++// same kernel as upstream, so tokens do not change (checked by the run package).
++//
++// Environment: GGML_CHALPX=1 on; GGML_CHALPX_SITOUT=0, GGML_CHALPX_HOP=0,
++// GGML_CHALPX_LEARN=0 switch single ideas off (ablations); GGML_CHALPX_THR=0.15,
++// GGML_CHALPX_BUSY=0.2;
++// GGML_CHALPX_BIG="5-9,15-19" overrides class detection; GGML_CHALPX_LOG=1 prints
++// every decision to stderr, GGML_CHALPX_LOG=0 (default) prints a one-line summary
++// per thread pool when the pool is freed (if GGML_CHALPX_SUMMARY is not 0).
++
++#if !defined(GGML_USE_OPENMP) && defined(__linux__)
++#define GGML_CHALPX_ON 1
++#else
++#define GGML_CHALPX_ON 0
++#endif
++
++#define CHALPX_NCAND 4
++#define CHALPX_MAXCPU 1024
++
++enum { CHALPX_C_ALL = 0, CHALPX_C_TAIL60 = 1, CHALPX_C_TAIL30 = 2, CHALPX_C_BIG = 3 };
++static const char * chalpx_cand_name[CHALPX_NCAND] = { "all", "tail60", "tail30", "big" };
++static const double chalpx_cand_cut[CHALPX_NCAND]   = { 1.0, 0.6, 0.3, 1.0 };
++
++struct chalpx_slot { // one per worker, written by that worker
++    int64_t wall_ns;
++    int64_t cpu_ns;
++    int32_t cpu;
++    int32_t ran;
++    char pad[40];
++};
++
++struct chalpx_phase {
++    int    exploit;            // 0 checking candidates, 1 exploiting `best`
++    int    cand;               // candidate being checked
++    int    seen;               // graphs seen with this candidate (first one is warm-up)
++    double samp[8]; int nsamp; // timed graphs of this candidate
++    double cand_t[CHALPX_NCAND];
++    int    best;
++    double ref;                // median token time of `best` when chosen
++    double recent[8]; int nrec, irec;
++    long   since;              // graphs since the last check
++    int    checks;
++};
++
++struct chalpx_state {
++    int    on, sitout, hop, learn, log, summary;
++    double thr;
++    double busy_thr;              // a sitting-out member's core busier than this (from /proc/stat) stays out
++    int    n;                     // workers in the pool
++    int8_t little[GGML_MAX_N_THREADS]; // class of the worker's CPU (strict masks) - updated by observed cpu
++    int8_t classes;               // 1 or 2 classes among the pool's CPUs
++    int    rank[GGML_MAX_N_THREADS];   // rank in the current graph, -1 = not taking part
++    int    rank_little[GGML_MAX_N_THREADS];
++    int    sit[GGML_MAX_N_THREADS];    // >0: sitting out, graphs until the next probe
++    int    backoff[GGML_MAX_N_THREADS];
++    unsigned hist[GGML_MAX_N_THREADS]; // last 3 graphs: bit set = lost > thr
++    int    probing[GGML_MAX_N_THREADS];
++    long long st_busy[GGML_MAX_N_THREADS], st_total[GGML_MAX_N_THREADS]; // /proc/stat of the member's core at sit-out
++    int    st_cpu[GGML_MAX_N_THREADS];
++    long   back_at[GGML_MAX_N_THREADS];  // graph count when the member last came back
++    int    n_active;
++    double cut;                   // LITTLE members stop taking chunks at cut * nchunks
++    int    cur_phase, cur_cand;
++    int    epoch;                 // bumped when the member set changes for reasons other than the candidate
++    int    last_epoch;
++    long   graphs[2];
++    long   sitouts, hops, probes, seed_sits, seed_hops;
++    int    seed;
++    int64_t t0;
++    struct chalpx_phase ph[2];
++    struct chalpx_slot slot[GGML_MAX_N_THREADS];
++};
++
++static int8_t chalpx_cpu_little[CHALPX_MAXCPU];
++static int    chalpx_cpu_classes = -1;
++
++static int64_t chalpx_now_ns(void) {
++#if GGML_CHALPX_ON
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
++#else
++    return 0;
++#endif
++}
++
++static int64_t chalpx_cpu_ns(void) {
++#if GGML_CHALPX_ON
++    struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
++#else
++    return 0;
++#endif
++}
++
++static double chalpx_env_d(const char * k, double d) { const char * v = getenv(k); return v && *v ? atof(v) : d; }
++static int    chalpx_env_i(const char * k, int d)    { const char * v = getenv(k); return v && *v ? atoi(v) : d; }
++
++static long chalpx_read_long(const char * path) {
++    FILE * f = fopen(path, "r"); if (!f) return -1;
++    long v = -1; if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); return v;
++}
++
++// big = 0, LITTLE = 1 for every CPU: env override, else cpu_capacity, else
++// cpuinfo_max_freq, else the MIDR part numbers of known Arm LITTLE cores.
++static void chalpx_detect_classes(void) {
++    if (chalpx_cpu_classes >= 0) return;
++    memset(chalpx_cpu_little, 0, sizeof(chalpx_cpu_little));
++    chalpx_cpu_classes = 1;
++    const char * ov = getenv("GGML_CHALPX_BIG");
++    if (ov && *ov) {
++        for (int c = 0; c < CHALPX_MAXCPU; c++) chalpx_cpu_little[c] = 1;
++        const char * p = ov;
++        while (*p) {
++            char * e; long a = strtol(p, &e, 10); long b = a;
++            if (e == p) break;
++            if (*e == '-') { p = e + 1; b = strtol(p, &e, 10); }
++            for (long c = a; c <= b && c < CHALPX_MAXCPU; c++) if (c >= 0) chalpx_cpu_little[c] = 0;
++            p = (*e == ',') ? e + 1 : e;
++        }
++        chalpx_cpu_classes = 2;
++        return;
++    }
++    // 1. MIDR part numbers (/proc/cpuinfo) of known Arm LITTLE and big cores
++    {
++        FILE * f = fopen("/proc/cpuinfo", "r");
++        int8_t tmp[CHALPX_MAXCPU]; memset(tmp, 0, sizeof(tmp));
++        int nl = 0, nb = 0;
++        if (f) {
++            char line[256]; int cur = -1;
++            while (fgets(line, sizeof(line), f)) {
++                int v; unsigned part;
++                if (sscanf(line, "processor : %d", &v) == 1) cur = v;
++                else if (sscanf(line, "CPU part : %x", &part) == 1 && cur >= 0 && cur < CHALPX_MAXCPU) {
++                    // LITTLE/mid: A55 d05, A510 d46, A520 d80, A715 d4d, A720 d81, A725 d87; big: X925 d85, X4 d82, X3 d4e ...
++                    int little = (part == 0xd05 || part == 0xd46 || part == 0xd80 || part == 0xd4d || part == 0xd81 || part == 0xd87);
++                    tmp[cur] = (int8_t) little;
++                    if (little) nl++; else nb++;
++                }
++            }
++            fclose(f);
++        }
++        if (nl > 0 && nb > 0) { memcpy(chalpx_cpu_little, tmp, sizeof(tmp)); chalpx_cpu_classes = 2; return; }
++    }
++    // 2. cpu_capacity, then cpuinfo_max_freq: two classes only if the values fall into two groups
++    //    separated by a gap of more than 15% (the GB10's big cores alone differ by about 3%)
++    long val[CHALPX_MAXCPU]; int ncpu = 0;
++    const char * files[2] = { "cpu_capacity", "cpufreq/cpuinfo_max_freq" };
++    for (int k = 0; k < 2; k++) {
++        ncpu = 0;
++        long sorted[CHALPX_MAXCPU]; int ns = 0;
++        for (int c = 0; c < CHALPX_MAXCPU; c++) {
++            char path[128]; snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", c, files[k]);
++            long v = chalpx_read_long(path);
++            if (v < 0) { if (c == 0) break; val[c] = -1; continue; }
++            val[c] = v; ncpu = c + 1; sorted[ns++] = v;
++        }
++        if (ns < 2) continue;
++        for (int i = 1; i < ns; i++) { long x = sorted[i]; int j = i - 1; while (j >= 0 && sorted[j] > x) { sorted[j + 1] = sorted[j]; j--; } sorted[j + 1] = x; }
++        double best_gap = 1.0; long split = -1;
++        for (int i = 1; i < ns; i++) {
++            double g = (double) sorted[i] / (double) (sorted[i - 1] > 0 ? sorted[i - 1] : 1);
++            if (g > best_gap) { best_gap = g; split = sorted[i]; }
++        }
++        if (best_gap > 1.15 && split > 0) {
++            for (int c = 0; c < ncpu; c++) chalpx_cpu_little[c] = (val[c] >= 0 && val[c] < split) ? 1 : 0;
++            chalpx_cpu_classes = 2;
++            return;
++        }
++    }
++}
++
++static int chalpx_cpu_of_mask(const bool * mask) {
++    int c = -1, n = 0;
++    for (int i = 0; i < GGML_MAX_N_THREADS; i++) if (mask[i]) { c = i; n++; }
++    return n == 1 ? c : -1;
++}
++
++static void chalpx_init(struct ggml_threadpool * tp);
++static void chalpx_free(struct ggml_threadpool * tp);
++
++#if GGML_CHALPX_ON
++
++static void chalpx_log(struct chalpx_state * hx, const char * fmt, ...) {
++    if (!hx->log) return;
++    va_list ap; va_start(ap, fmt);
++    fprintf(stderr, "chalpx %8.3f ", (double) (chalpx_now_ns() - hx->t0) * 1e-9);
++    vfprintf(stderr, fmt, ap);
++    fputc('\n', stderr);
++    va_end(ap);
++}
++
++// busy and total time (USER_HZ ticks) of one core from /proc/stat; -1 if unknown
++static int chalpx_core_ticks(int cpu, long long * busy, long long * total) {
++    if (cpu < 0) return -1;
++    FILE * f = fopen("/proc/stat", "r");
++    if (!f) return -1;
++    char line[512]; char want[16]; snprintf(want, sizeof(want), "cpu%d ", cpu);
++    int rc = -1;
++    while (fgets(line, sizeof(line), f)) {
++        if (strncmp(line, want, strlen(want)) != 0) continue;
++        long long v[10] = {0};
++        int n = sscanf(line + strlen(want), "%lld %lld %lld %lld %lld %lld %lld %lld %lld %lld",
++                       &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9]);
++        if (n >= 4) {
++            long long tot = 0; for (int i = 0; i < n && i < 8; i++) tot += v[i];
++            *total = tot; *busy = tot - v[3] - (n > 4 ? v[4] : 0); // minus idle and iowait
++            rc = 0;
++        }
++        break;
++    }
++    fclose(f);
++    return rc;
++}
++
++// a member starts to sit out: remember its core's counters, so that the probe can
++// first ask the kernel whether somebody else kept that core busy meanwhile
++static void chalpx_sit(struct chalpx_state * hx, int j, int cpu) {
++    // back-off: doubles when the member comes back and loses again soon (a bursty neighbour),
++    // starts at 16 graphs again after 64 quiet graphs
++    long g = hx->graphs[0] + hx->graphs[1];
++    if (hx->back_at[j] > 0) {
++        if (g - hx->back_at[j] < 64) hx->backoff[j] = hx->backoff[j] * 2 > 1024 ? 1024 : hx->backoff[j] * 2;
++        else hx->backoff[j] = 16;
++        hx->back_at[j] = 0;
++    }
++    hx->sit[j] = hx->backoff[j];
++    hx->st_cpu[j] = cpu;
++    if (chalpx_core_ticks(cpu, &hx->st_busy[j], &hx->st_total[j]) != 0) hx->st_cpu[j] = -1;
++}
++
++static void chalpx_init(struct ggml_threadpool * tp) {
++    tp->hx = NULL;
++    if (chalpx_env_i("GGML_CHALPX", 0) != 1) return;
++    struct chalpx_state * hx = calloc(1, sizeof(struct chalpx_state));
++    if (!hx) return;
++    chalpx_detect_classes();
++    hx->on      = 1;
++    hx->sitout  = chalpx_env_i("GGML_CHALPX_SITOUT", 1);
++    hx->hop     = chalpx_env_i("GGML_CHALPX_HOP", 1);
++    hx->learn   = chalpx_env_i("GGML_CHALPX_LEARN", 1);
++    hx->log     = chalpx_env_i("GGML_CHALPX_LOG", 0);
++    hx->summary = chalpx_env_i("GGML_CHALPX_SUMMARY", 1);
++    hx->thr     = chalpx_env_d("GGML_CHALPX_THR", 0.15);
++    hx->busy_thr = chalpx_env_d("GGML_CHALPX_BUSY", 0.2);
++    hx->n       = tp->n_threads;
++    hx->t0      = chalpx_now_ns();
++    hx->cut     = 1.0;
++    int nl = 0, nb = 0;
++    for (int j = 0; j < hx->n; j++) {
++        int c = chalpx_cpu_of_mask(tp->workers[j].cpumask);
++        hx->little[j] = (int8_t) ((c >= 0 && c < CHALPX_MAXCPU) ? chalpx_cpu_little[c] : 0);
++        hx->backoff[j] = 16;
++        if (hx->little[j]) nl++; else nb++;
++    }
++    hx->classes = (int8_t) ((chalpx_cpu_classes == 2 && nl > 0 && nb > 0) ? 2 : 1);
++    for (int p = 0; p < 2; p++) { hx->ph[p].best = CHALPX_C_ALL; }
++    // nothing to learn with one class (or with the learner off): exploit "all" at once
++    for (int p = 0; p < 2; p++) if (hx->classes == 1 || !hx->learn || p == 1) hx->ph[p].exploit = 1;
++    // seed: before any thread exists, ask the kernel which member cores are already busy
++    // (50 ms of /proc/stat). A busy caller core is swapped with a quiet core of the same class
++    // (the caller's affinity is applied after this), busy members start sitting out.
++    hx->seed = chalpx_env_i("GGML_CHALPX_SEED", 1);
++    if (hx->seed && hx->sitout) {
++        long long b0[GGML_MAX_N_THREADS], t0[GGML_MAX_N_THREADS], b1, t1;
++        double fr[GGML_MAX_N_THREADS]; int cpu[GGML_MAX_N_THREADS];
++        for (int j = 0; j < hx->n; j++) {
++            cpu[j] = chalpx_cpu_of_mask(tp->workers[j].cpumask); fr[j] = -1;
++            if (chalpx_core_ticks(cpu[j], &b0[j], &t0[j]) != 0) cpu[j] = -1;
++        }
++        struct timespec ts = { 0, 50 * 1000 * 1000 }; nanosleep(&ts, NULL);
++        for (int j = 0; j < hx->n; j++)
++            if (cpu[j] >= 0 && chalpx_core_ticks(cpu[j], &b1, &t1) == 0 && t1 > t0[j])
++                fr[j] = (double) (b1 - b0[j]) / (double) (t1 - t0[j]);
++        if (hx->hop && fr[0] > hx->busy_thr) {
++            int best = -1; double bf = 1e9;
++            for (int k = 1; k < hx->n; k++)
++                if (cpu[k] >= 0 && fr[k] >= 0 && hx->little[k] == hx->little[0] && fr[k] < bf) { bf = fr[k]; best = k; }
++            if (best > 0 && bf <= hx->busy_thr) {
++                bool tmp[GGML_MAX_N_THREADS];
++                memcpy(tmp, tp->workers[0].cpumask, sizeof(tmp));
++                memcpy(tp->workers[0].cpumask, tp->workers[best].cpumask, sizeof(tmp));
++                memcpy(tp->workers[best].cpumask, tmp, sizeof(tmp));
++                int c = cpu[0]; cpu[0] = cpu[best]; cpu[best] = c;
++                double f = fr[0]; fr[0] = fr[best]; fr[best] = f;
++                hx->hops++; hx->seed_hops++;
++                chalpx_log(hx, "seed: caller core %d busy %.2f, caller starts on %d", cpu[best], fr[best], cpu[0]);
++            }
++        }
++        for (int j = 1; j < hx->n; j++)
++            if (cpu[j] >= 0 && fr[j] > hx->busy_thr) {
++                chalpx_sit(hx, j, cpu[j]); hx->sitouts++; hx->seed_sits++;
++                chalpx_log(hx, "seed: member %d core %d busy %.2f, sits out %d graphs", j, cpu[j], fr[j], hx->sit[j]);
++            }
++    }
++    tp->hx = hx;
++    if (hx->log) {
++        char cl[256]; int o = 0;
++        for (int j = 0; j < hx->n && o < (int) sizeof(cl) - 8; j++)
++            o += snprintf(cl + o, sizeof(cl) - o, "%d%s ", chalpx_cpu_of_mask(tp->workers[j].cpumask), hx->little[j] ? "L" : "B");
++        chalpx_log(hx, "init n=%d classes=%d big=%d little=%d sitout=%d hop=%d learn=%d thr=%.2f cores: %s",
++                  hx->n, hx->classes, nb, nl, hx->sitout, hx->hop, hx->learn, hx->thr, cl);
++    }
++}
++
++static void chalpx_free(struct ggml_threadpool * tp) {
++    struct chalpx_state * hx = tp->hx;
++    if (!hx) return;
++    if (hx->summary) {
++        fprintf(stderr, "chalpx summary: n=%d classes=%d graphs gen=%ld batch=%ld gen-choice=%s checks=%d sitouts=%ld probes=%ld hops=%ld seed-sits=%ld seed-hops=%ld\n",
++                hx->n, hx->classes, hx->graphs[0], hx->graphs[1], chalpx_cand_name[hx->ph[0].best], hx->ph[0].checks,
++                hx->sitouts, hx->probes, hx->hops, hx->seed_sits, hx->seed_hops);
++    }
++    free(hx);
++    tp->hx = NULL;
++}
++
++// generation graph (0) or batch/prompt graph (1)
++static int chalpx_phase_of(const struct ggml_cgraph * g) {
++    for (int i = 0; i < g->n_nodes; i++) {
++        const struct ggml_tensor * t = g->nodes[i];
++        if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && t->src[1]) {
++            return t->src[1]->ne[1] > 1 ? 1 : 0;
++        }
++    }
++    return 1;
++}
++
++static int chalpx_cmp_d(const void * a, const void * b) {
++    double x = *(const double *) a, y = *(const double *) b; return (x > y) - (x < y);
++}
++static double chalpx_median(const double * v, int n) {
++    double t[16]; if (n <= 0) return 0; if (n > 16) n = 16;
++    memcpy(t, v, sizeof(double) * n); qsort(t, n, sizeof(double), chalpx_cmp_d);
++    return (n & 1) ? t[n / 2] : 0.5 * (t[n / 2 - 1] + t[n / 2]);
++}
++
++// main thread, before kickoff: choose who takes part in this graph; returns n_active
++static int chalpx_plan(struct ggml_threadpool * tp, const struct ggml_cgraph * g, int n_threads) {
++    struct chalpx_state * hx = tp->hx;
++    int phase = chalpx_phase_of(g);
++    struct chalpx_phase * ph = &hx->ph[phase];
++    int cand = ph->exploit ? ph->best : ph->cand;
++    hx->cur_phase = phase; hx->cur_cand = cand;
++
++    // probes: a sitting-out member whose back-off ran out takes part once
++    for (int j = 1; j < n_threads; j++) {
++        hx->probing[j] = 0;
++        if (hx->sit[j] > 0 && --hx->sit[j] == 0) {
++            // run-queue window: while the member slept, was its core busy anyway?
++            long long b, t;
++            if (hx->st_cpu[j] >= 0 && chalpx_core_ticks(hx->st_cpu[j], &b, &t) == 0) {
++                long long db = b - hx->st_busy[j], dt = t - hx->st_total[j];
++                if (dt < 5) { hx->sit[j] = hx->backoff[j]; continue; }       // window too short to tell: wait more
++                if ((double) db > hx->busy_thr * (double) dt) {               // somebody else ran there: stay out
++                    hx->backoff[j] = hx->backoff[j] * 2 > 1024 ? 1024 : hx->backoff[j] * 2;
++                    chalpx_sit(hx, j, hx->st_cpu[j]);
++                    hx->sit[j] = hx->backoff[j];
++                    chalpx_log(hx, "member %d: core %d busy %.2f while out: stays out %d graphs", j, hx->st_cpu[j],
++                              (double) db / (double) dt, hx->backoff[j]);
++                    continue;
++                }
++            }
++            hx->probing[j] = 1; hx->probes++;
++        }
++    }
++    int n_active = 0, n_little = 0, n_big = 0;
++    for (int j = 0; j < hx->n; j++) {
++        int want = j < n_threads;
++        if (want && cand == CHALPX_C_BIG && hx->little[j] && j != 0) want = 0;
++        if (want && j != 0 && hx->sit[j] > 0) want = 0;
++        hx->rank[j] = want ? n_active++ : -1;
++        if (want) { if (hx->little[j]) n_little++; else n_big++; }
++    }
++    int r = 0;
++    for (int j = 0; j < hx->n; j++) if (hx->rank[j] >= 0) hx->rank_little[r++] = hx->little[j];
++    hx->cut = (n_big > 0 && n_little > 0) ? chalpx_cand_cut[cand] : 1.0;
++    hx->n_active = n_active;
++    for (int j = 0; j < hx->n; j++) hx->slot[j].ran = 0;
++    return n_active;
++}
++
++static void chalpx_set_affinity_of(pthread_t th, int cpu) {
++    cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s);
++    pthread_setaffinity_np(th, sizeof(s), &s);
++}
++
++// main thread, after the graph: read what every member measured, decide sit-outs,
++// caller moves and the learner's next step
++static void chalpx_update(struct ggml_threadpool * tp, int64_t graph_ns) {
++    struct chalpx_state * hx = tp->hx;
++    int phase = hx->cur_phase;
++    struct chalpx_phase * ph = &hx->ph[phase];
++    hx->graphs[phase]++;
++    int changed = 0;
++
++    // 1. lost time per member
++    if (hx->sitout && graph_ns > 200000) {
++        for (int j = 0; j < hx->n; j++) {
++            struct chalpx_slot * s = &hx->slot[j];
++            if (!s->ran || s->wall_ns <= 0) continue;
++            double lost = (double) (s->wall_ns - s->cpu_ns) / (double) s->wall_ns;
++            hx->hist[j] = ((hx->hist[j] << 1) | (lost > hx->thr ? 1u : 0u)) & 7u;
++            int busy2 = __builtin_popcount(hx->hist[j]) >= 2;
++            if (j == 0) {
++                if (busy2 && hx->hop) {
++                    // caller move: swap cores with the quietest active member of the same class
++                    int best = -1; double bl = 1e9, bscore = 1e9;
++                    for (int k = 1; k < hx->n; k++) {
++                        struct chalpx_slot * q = &hx->slot[k];
++                        if (hx->rank[k] < 0 || !q->ran || q->wall_ns <= 0) continue;
++                        double lk = (double) (q->wall_ns - q->cpu_ns) / (double) q->wall_ns;
++                        double score = lk + (hx->little[k] != hx->little[0] ? 1.0 : 0.0); // same class first
++                        if (score < bscore) { bscore = score; bl = lk; best = k; }
++                    }
++                    int c0 = chalpx_cpu_of_mask(tp->workers[0].cpumask);
++                    int cb = best > 0 ? chalpx_cpu_of_mask(tp->workers[best].cpumask) : -1;
++                    if (best > 0 && c0 >= 0 && cb >= 0 && bl < hx->thr) {
++                        bool tmp[GGML_MAX_N_THREADS];
++                        memcpy(tmp, tp->workers[0].cpumask, sizeof(tmp));
++                        memcpy(tp->workers[0].cpumask, tp->workers[best].cpumask, sizeof(tmp));
++                        memcpy(tp->workers[best].cpumask, tmp, sizeof(tmp));
++                        int8_t l = hx->little[0]; hx->little[0] = hx->little[best]; hx->little[best] = l;
++                        chalpx_set_affinity_of(pthread_self(), cb);
++                        chalpx_set_affinity_of(tp->workers[best].thrd, c0);
++                        hx->hist[0] = 0; hx->hist[best] = 7;
++                        chalpx_sit(hx, best, c0); hx->sitouts++;
++                        hx->hops++; changed = 1;
++                        chalpx_log(hx, "hop caller cpu %d -> %d (member %d now on %d, sits out %d graphs)", c0, cb, best, c0, hx->sit[best]);
++                    } else {
++                        chalpx_log(hx, "caller core %d busy, no move (best member %d cpu %d lost %.2f)", c0, best, cb, bl);
++                    }
++                }
++                continue;
++            }
++            if (hx->sit[j] > 0) continue; // already handled (caller move)
++            if (hx->probing[j]) {
++                // back in (the core looked quiet while the member was out). One graph says little
++                // (a thread that just woke up is favoured by the scheduler), so the member is judged
++                // like any other from now on: 2 of its next 3 graphs
++                hx->hist[j] = lost > hx->thr ? 1u : 0u; hx->back_at[j] = hx->graphs[0] + hx->graphs[1]; changed = 1;
++                chalpx_log(hx, "member %d (cpu %d) back in (lost %.2f in its first graph)", j, s->cpu, lost);
++                continue;
++            }
++            if (busy2) {
++                chalpx_sit(hx, j, s->cpu); hx->sitouts++; changed = 1;
++                chalpx_log(hx, "member %d (cpu %d) lost %.2f: sits out %d graphs", j, s->cpu, lost, hx->sit[j]);
++            }
++        }
++    }
++    if (changed) hx->epoch++;
++
++    // 2. learner (generation only)
++    double t = (double) graph_ns;
++    if (!ph->exploit) {
++        if (hx->epoch != hx->last_epoch) { ph->seen = 0; ph->nsamp = 0; hx->last_epoch = hx->epoch; return; }
++        if (ph->seen++ > 0 && ph->nsamp < 8) ph->samp[ph->nsamp++] = t;
++        double best_so_far = 0;
++        for (int c = 0; c < ph->cand; c++) if (best_so_far == 0 || ph->cand_t[c] < best_so_far) best_so_far = ph->cand_t[c];
++        const int early = ph->nsamp == 1 && best_so_far > 0 && t > 1.5 * best_so_far; // clearly worse: one token is enough
++        if (ph->nsamp >= 3 || early) {
++            ph->cand_t[ph->cand] = chalpx_median(ph->samp, ph->nsamp);
++            chalpx_log(hx, "check %s: %.3f ms/token", chalpx_cand_name[ph->cand], ph->cand_t[ph->cand] * 1e-6);
++            ph->seen = 0; ph->nsamp = 0;
++            if (++ph->cand >= CHALPX_NCAND) {
++                int b = 0;
++                for (int c = 1; c < CHALPX_NCAND; c++) if (ph->cand_t[c] < ph->cand_t[b] * 0.98) b = c; // keep "all" unless 2% better
++                ph->best = b; ph->ref = ph->cand_t[b]; ph->exploit = 1; ph->since = 0; ph->nrec = 0; ph->irec = 0; ph->checks++;
++                chalpx_log(hx, "choose %s (%.3f ms/token)", chalpx_cand_name[b], ph->ref * 1e-6);
++            }
++        }
++        return;
++    }
++    if (phase != 0 || hx->classes == 1 || !hx->learn) return;
++    // exploit: drift check (median of the last 8 tokens 25% above the reference), or every 1024 tokens
++    ph->since++;
++    ph->recent[ph->irec] = t; ph->irec = (ph->irec + 1) & 7; if (ph->nrec < 8) ph->nrec++;
++    if (changed) { ph->nrec = 0; ph->irec = 0; }
++    int drift = ph->nrec == 8 && chalpx_median(ph->recent, 8) > 1.25 * ph->ref;
++    if (drift || ph->since >= 1024) {
++        chalpx_log(hx, "%s: check again", drift ? "drift" : "periodic");
++        ph->exploit = 0; ph->cand = 0; ph->seen = 0; ph->nsamp = 0; hx->last_epoch = hx->epoch;
++    }
++}
++
++#else
++static void chalpx_init(struct ggml_threadpool * tp) { tp->hx = NULL; }
++static void chalpx_free(struct ggml_threadpool * tp) { (void) tp; }
++#endif
++
++// chunk limit for matrix products (used by ggml-cpu.c and repack.cpp)
++int64_t ggml_chalpx_chunk_limit(const struct ggml_compute_params * params, int64_t nchunks) {
++    const struct chalpx_state * hx = params->threadpool ? params->threadpool->hx : NULL;
++    if (!hx || hx->cut >= 1.0 || params->ith < 0 || params->ith >= hx->n_active) return nchunks;
++    if (!hx->rank_little[params->ith]) return nchunks;
++    return (int64_t) (hx->cut * (double) nchunks);
++}
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index f515c577c..35697178c 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -4750,6 +4750,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+         // The first chunk comes from our thread_id, the rest will get auto-assigned.
+         int current_chunk = ith;
++        const int64_t hx_lim = ggml_chalpx_chunk_limit(params, nchunk0 * nchunk1);
+ 
+         while (current_chunk < nchunk0 * nchunk1) {
+             const int64_t ith0 = current_chunk % nchunk0;
+@@ -4776,6 +4777,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+             forward_mul_mat_one_chunk(params, dst, src0_start, src0_end, src1_start, src1_end);
+ 
++            // CHALPX: a LITTLE member leaves the tail of the product to the big members
++            if (hx_lim < nchunk0 * nchunk1 && ggml_threadpool_chunk_add(params->threadpool, 0) >= hx_lim) {
++                break;
++            }
++
+             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+         }
+     }
