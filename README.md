@@ -23,26 +23,26 @@ For each group of loops, CHALPX:
 
 ## Quick start
 
-Three scripts at the top do everything. Run each one inside a job that has
-the whole node (`srun ... --exclusive`); the benchmark scripts refuse to start
+Three scripts at the top do everything. Run each one on a machine you have
+to yourself (no other heavy processes); the benchmark scripts refuse to start
 if another process already keeps a core busy.
 
 | script | where | what | time |
 |---|---|---|---|
-| `run-tests.sh` | Spark or x86 | builds, then runs every test program and correctness check; PASS / FAIL per test | ~10 min + build |
-| `run-benchmarks-arm.sh` | DGX Spark (GB10, aarch64), e.g. one whole GB10 node | builds, then runs every benchmark; `--with-llm` adds the llama.cpp experiments | ~6 h (~10 h with LLM) |
-| `run-benchmarks-x86.sh` | symmetric x86 node with SMT off, e.g. 2x EPYC 7352 | builds, then runs every benchmark | ~2 h |
+| `run-tests.sh` | aarch64 big/LITTLE or x86 | builds, then runs every test program and correctness check; PASS / FAIL per test | ~10 min + build |
+| `run-benchmarks-arm.sh` | big/LITTLE aarch64 machine, e.g. NVIDIA DGX Spark (GB10) | builds, then runs every benchmark; `--with-llm` adds the llama.cpp experiments | ~6 h (~10 h with LLM) |
+| `run-benchmarks-x86.sh` | symmetric x86 machine with SMT off | builds, then runs every benchmark | ~2 h |
 
-    # on a Spark node
-    srun -p <spark partition> -w <node> -N 1 --exclusive --time=10:00:00 --pty bash
+    # on the big/LITTLE aarch64 machine
     bash run-tests.sh
     nohup bash run-benchmarks-arm.sh > run-benchmarks-arm.txt 2>&1 &
 
-    # on the x86 node
-    srun -p <x86 partition> -w <node> -N 1 --exclusive --time=4:00:00 --pty bash
-    module load gcc/14.2.0          # if HPX was built with it
+    # on the x86 machine
     bash run-tests.sh
     nohup bash run-benchmarks-x86.sh > run-benchmarks-x86.txt 2>&1 &
+
+On a cluster, run them inside a job that has the whole node, and make the
+compiler HPX was built with available first.
 
 Options of both benchmark scripts: `--quick` (every step at tiny sizes in a
 few minutes, to check the setup; the numbers mean nothing), `--only=a,b`
@@ -160,25 +160,24 @@ the runner as one loop. CHALPX then decides which core runs which chunk.
 - HPX 2.x, built with the compiler you build CHALPX with.
 - Clang (for the plugin; on x86 the plugin is off and GCC works).
 - For the baselines: libomp (or libgomp with GCC) and oneTBB. The scripts
-  build oneTBB 2022.1 into `/work/$USER/install/__tbb` (x86:
-  `__tbb-x86_64`) if they don't find one.
+  build oneTBB 2022.1 into the toolchain folder (below) if they don't find
+  one.
 - For the LLM experiments: git and internet access once (llama.cpp commit
   `c82b798`, two GGUF models, the Azure LLM inference trace).
 
-The scripts look for the toolchain in `/work/$USER/install/` (a shared-cluster
-layout). Point them elsewhere with environment variables:
+Point the scripts at your toolchain with environment variables:
 
 | variable | meaning |
 |---|---|
-| `CHALPX_CXX` | the C++ compiler (Spark default: `/work/$USER/install/__llvm/bin/clang++`; x86 default: the compiler HPX was built with) |
-| `HPX_DIR` | `<HPX prefix>/lib/cmake/HPX` (Spark default: `/work/$USER/install/__hpx-clang/lib/cmake/HPX`; x86: the first x86 HPX found) |
+| `CHALPX_CXX` | the C++ compiler (default: the compiler HPX was built with) |
+| `HPX_DIR` | `<HPX prefix>/lib/cmake/HPX` (or `lib64/...`) of an HPX 2.x install |
 | `TBB_DIR` | `<oneTBB prefix>/lib/cmake/TBB` |
 | `CHALPX_OMP_PREFIX` | prefix of an LLVM install with `libomp.so` (default: next to the clang) |
 | `CHALPX_RESULTS` | results folder (default `results/`) |
 | `REPS` | fewer (or more) fresh processes per case |
-| `MODEL_DIR`, `TRACE` | LLM models folder and trace file (default `/work/$USER/llm-models`, `/work/$USER/llm-traces/azure_conv.csv`) |
+| `MODEL_DIR`, `TRACE` | LLM models folder and trace file |
 
-On the Spark, run outside any Python venv whose `cmake` is broken (or set
+Run outside any Python venv whose `cmake` is broken (or set
 `CMAKE_BIN=/usr/bin/cmake`).
 
 ## Building by hand
